@@ -15,7 +15,8 @@ MODEL_CONFIGS = {
     "small": {"d_model": 768, "d_ff": 3072, "num_layers": 12, "num_heads": 12},
     "medium": {"d_model": 1024, "d_ff": 4096, "num_layers": 24, "num_heads": 16},
     "large": {"d_model": 1280, "d_ff": 5120, "num_layers": 36, "num_heads": 20},
-    "xl": {"d_model": 1600, "d_ff": 6400, "num_layers": 48, "num_heads": 25},
+    "xl": {"d_model": 2560, "d_ff": 10240, "num_layers": 32, "num_heads": 32},
+    "10B": {"d_model": 4608, "d_ff": 12288, "num_layers": 50, "num_heads": 36},
 }
 
 
@@ -39,6 +40,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--warmup-steps", type=int, default=5, help="untimed steps before measuring")
     parser.add_argument("--num-steps", type=int, default=10, help="timed steps")
+    parser.add_argument(
+        "--mixed-precision",
+        choices=["none", "bf16"],
+        default="none",
+        help="run forward/backward under torch.autocast with the given dtype",
+    )
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
@@ -72,18 +79,23 @@ def main():
     input_ids = torch.randint(0, args.vocab_size, (args.batch_size, args.context_length), device=device)
     targets = torch.randint(0, args.vocab_size, (args.batch_size, args.context_length), device=device)
 
-    def step() -> None:
+    use_bf16 = args.mixed_precision == "bf16"
+
+    def step():
         with torch.set_grad_enabled(args.mode != "forward"):
-            logits = model(input_ids)
-            if args.mode == "forward":
-                return
-            loss = cross_entropy(logits, targets)
+            # enable参数:表示这段代码的低精度开关，如果为False，则为外层bf16内层fp32
+            # 若为True则内外层都为bf16
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits = model(input_ids)
+                if args.mode == "forward":
+                    return
+                loss = cross_entropy(logits, targets)
         loss.backward()
         if args.mode == "train":
             optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
-    def synchronize() -> None:
+    def synchronize():
         # CUDA kernels are asynchronous: without this we would time only the
         # launch of the work, not its execution on the GPU.
         if use_cuda:
@@ -109,7 +121,8 @@ def main():
 
     print(f"model={args.model_size} d_model={args.d_model} d_ff={args.d_ff} "
           f"layers={args.num_layers} heads={args.num_heads} params={model.get_num_params():,}")
-    print(f"device={device} mode={args.mode} batch={args.batch_size} ctx={args.context_length}")
+    print(f"device={device} mode={args.mode} precision={args.mixed_precision} "
+          f"batch={args.batch_size} ctx={args.context_length}")
     print(f"time per step: {mean * 1e3:.2f} ms (std {std * 1e3:.2f} ms) over {args.num_steps} steps")
     print(f"throughput: {tokens_per_step / mean:,.0f} tokens/s")
     if use_cuda:

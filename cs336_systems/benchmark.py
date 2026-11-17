@@ -96,8 +96,8 @@ def main():
         optimizer.zero_grad(set_to_none=True)
 
     def synchronize():
-        # CUDA kernels are asynchronous: without this we would time only the
-        # launch of the work, not its execution on the GPU.
+        # CUDA 内核是异步执行的：如果没有这一步，
+        # 我们测量的就只是任务的提交时间，而不是它在 GPU 上的实际运行时间。
         if use_cuda:
             torch.cuda.synchronize()
 

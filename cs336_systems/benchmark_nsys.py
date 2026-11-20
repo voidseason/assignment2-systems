@@ -1,8 +1,8 @@
-"""nsys profiling copy of benchmark.py (Problem nsys_profile, 2.1.4).
-
-`benchmark.py` is kept untouched for the timing deliverables of 2.1.3.  This copy adds
-NVTX ranges and an optional CUDA profiler capture bracket, so `nsys profile` can
-attribute GPU time to forward / backward / optimizer and to the three stages of
+"""
+nsys profiling copy of benchmark.py
+This copy adds NVTX ranges,checkpoint mechanism,and an optional CUDA profiler capture bracket, 
+so `nsys profile` can attribute GPU time to
+forward / backward / optimizer and to the three stages of
 scaled dot-product attention.
 """
 
@@ -47,6 +47,22 @@ def annotated_scaled_dot_product_attention(Q, K, V, mask=None):
         return einsum(attention_weights, V, "... query key, ... key d_v -> ... query d_v")
 
 
+class CheckpointedGroup(torch.nn.Module):
+    """Run a contiguous group of Transformer blocks inside one checkpoint call."""
+
+    def __init__(self, blocks):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList(blocks)
+
+    def forward(self, x):
+        def run(hidden):
+            for block in self.blocks:
+                hidden = block(hidden)
+            return hidden
+
+        return torch.utils.checkpoint.checkpoint(run, x, use_reentrant=False)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="nsys-profiling variant of the basics Transformer LM benchmark."
@@ -85,6 +101,23 @@ def parse_args() -> argparse.Namespace:
         help="bracket the timed steps with cudaProfilerStart/Stop, so "
         "`nsys profile --capture-range=cudaProfilerApi` records only warm-up-free steps",
     )
+    parser.add_argument(
+        "--memory-profile",
+        action="store_true",
+        help="record a PyTorch CUDA memory history snapshot for the timed steps",
+    )
+    parser.add_argument(
+        "--memory-snapshot",
+        default="memory_snapshot.pickle",
+        help="output path for the --memory-profile pickle file",
+    )
+    parser.add_argument(
+        "--checkpoint-blocks",
+        type=int,
+        default=0,
+        help="split model.layers into N checkpoint groups (0 disables checkpointing); "
+        "N=8 means 8 groups of 4 layers",
+    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
@@ -103,8 +136,8 @@ def main():
     device = torch.device(args.device)
     use_cuda = device.type == "cuda"
 
-    # Must happen before the model is built: the attention module looks the function up
-    # on the module object at call time.
+    # 替换该模块的attention函数必须在模型构建之前完成。
+    # 注意力模块会在调用时从模块对象上查找该函数
     if args.nvtx_attention:
         basics_model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
 
@@ -116,6 +149,14 @@ def main():
         num_heads=args.num_heads,
         d_ff=args.d_ff,
     ).to(device)
+    if args.checkpoint_blocks > 0:
+        blocks = list(model.layers)
+        n_groups = min(args.checkpoint_blocks, len(blocks))
+        group_size = math.ceil(len(blocks) / n_groups)
+        model.layers = torch.nn.ModuleList(
+            CheckpointedGroup(blocks[i : i + group_size])
+            for i in range(0, len(blocks), group_size)
+        )
     model.train()
     optimizer = AdamW(model.parameters(), lr=args.lr)
 
@@ -150,13 +191,21 @@ def main():
     for _ in range(args.warmup_steps):
         step()
     synchronize()
-
+    # PyTorch 内部维护一个`max_memory_allocated` 计数器，
+    # 记录从进程启动以来的显存峰值。
+    # warmup 阶段往往会有一次性的峰值
+    # （cuBLAS workspace、首次分配大块 buffer、autocast 缓存等），
+    # 如果不清零，最后打印的`peak memory allocated` 
+    # 反映的是 含 warmup 的最大值 ，而不是计时步的真实需求。
     if use_cuda:
         torch.cuda.reset_peak_memory_stats()
 
     # cudaProfilerApi capture starts here, so warm-up steps never enter the trace.
     if args.nsys_capture and use_cuda:
         torch.cuda.profiler.start()
+
+    if args.memory_profile and use_cuda:
+        torch.cuda.memory._record_memory_history(max_entries=1_000_000)
 
     times = []
     for _ in range(args.num_steps):
@@ -169,6 +218,11 @@ def main():
     if args.nsys_capture and use_cuda:
         synchronize()
         torch.cuda.profiler.stop()
+
+    if args.memory_profile and use_cuda:
+        synchronize()
+        torch.cuda.memory._dump_snapshot(args.memory_snapshot)
+        torch.cuda.memory._record_memory_history(enabled=None)
 
     mean = statistics.mean(times)
     std = statistics.stdev(times) if len(times) > 1 else 0.0
